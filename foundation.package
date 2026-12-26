@@ -1,0 +1,12 @@
+format foundation.package/v1
+name sftp
+version 0.1.0
+language 2
+fcs strict
+source src
+test_source tests
+dependency crew ^0.1.2 registry foundation
+dependency octets ^0.1.5 registry foundation
+dependency ssh ^0.1.0 registry foundation
+dependency sshkey ^0.1.0 registry foundation
+dependency vec ^0.1.3 registry foundation

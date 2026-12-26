@@ -1,0 +1,121 @@
+package sftp
+
+import octets
+import ssh
+import sshkey
+import std.concurrent
+
+// A session with the files of a server. One connection can have several.
+struct Client {
+    // Works with files.
+    Handle Handle
+    talking Task<void>
+
+    // Ends the session. It waits until all clones of the handle and all files
+    // are gone. The connection stays.
+    fn Close($self) Task<void> {
+        const Client { Handle talking } = self
+        discard Handle
+        talking
+    }
+}
+
+// Begins a session on a connection.
+fn Open(connection ssh.Handle) Task<Result<own Client, Error>> {
+    spawn open(connection.Clone())
+}
+
+// What a server says when a session begins.
+@concurrent.Transferable()
+struct greeting {
+    hasReplace bool
+    hasSync bool
+    // Counts the bytes that it took.
+    size usize
+}
+
+task open($connection ssh.Handle) Result<own Client, Error> {
+    const starting = connection.Start(ssh.Subsystem("sftp"))
+    const started = $starting.wait()
+    const session = started else reason {
+        return .Err(.Lost(reason = ssh.Reason(reason)))
+    }
+    const ssh.Session { Parts Input Life } = session
+    var hello = sshkey.NewWriter()
+    hello.Number(5)
+    hello.Byte(1)
+    hello.Number(3)
+    const writing = Input.Write(hello.Data.Copy())
+    const written = $writing.wait()
+    written else reason {
+        return .Err(.Lost(reason = ssh.Reason(reason)))
+    }
+    var data = octets.New()
+    while !isWhole(data) {
+        const received = Parts.receive()
+        const part = received else {
+            return .Err(.Lost(reason = "the server has ended it"))
+        }
+        match endOf(part) {
+            Some(reason): {
+                return .Err(reason)
+            }
+            None: {
+                data.Add(dataIn(part))
+            }
+        }
+    }
+    const greeting = greetingIn(data) else {
+        return .Err(.Damaged)
+    }
+    const rest = data.Part(greeting.size, data.Len())
+    const again = ssh.Session { Parts = Parts Input = Input Life = Life }
+    const Channel { sender receiver } = channel<ask>(256)
+    const talking = spawn talk($again, $rest, $receiver)
+    .Ok(own Client {
+        Handle = Handle {
+            asks = sender
+            hasReplace = greeting.hasReplace
+            hasSync = greeting.hasSync
+        }
+        talking = talking
+    })
+}
+
+// Tells whether the first message has come, or whether it never will.
+fn isWhole(data octets.Octets) bool {
+    if data.Len() < 4 return false
+    const size = data.Big(0, 4)
+    size > 262144 || u64.From(data.Len() - 4) >= size
+}
+
+fn greetingIn(data octets.Octets) Option<greeting> {
+    const size = usize.From(data.Big(0, 4))
+    if size > data.Len() - 4 || size < 5 return .None
+    var from = sshkey.NewReader(data.Part(4, 4 + size))
+    const kind = from.Byte() else {
+        return .None
+    }
+    const version = from.Number() else {
+        return .None
+    }
+    if kind != 2 || version < 3 return .None
+    var out = greeting { hasReplace = false hasSync = false size = size + 4 }
+    while from.Left() > 0 {
+        const name = from.Bytes() else {
+            return .None
+        }
+        const value = from.Bytes() else {
+            return .None
+        }
+        const words = textOf(name)
+        const isFirst = textOf(value) == "1"
+        if words == "posix-rename@openssh.com" && isFirst {
+            out.hasReplace = true
+        }
+        if words == "fsync@openssh.com" && isFirst {
+            out.hasSync = true
+        }
+    }
+    .Some(out)
+}

@@ -1,0 +1,116 @@
+package sftp
+
+import octets
+import sshkey
+import std.concurrent
+
+// Tells what a file is opened for.
+enum Way {
+    // It is read, and must exist.
+    Read
+    // It is written. It is made when it does not exist, and what it holds
+    // stays.
+    Write
+    // It is written and has nothing in it at first. It is made when it does not
+    // exist.
+    Replace
+    // It is written, and must not exist yet.
+    Create
+    // All that is written comes at its end, wherever it should go. It is made
+    // when it does not exist.
+    Append
+    // It is read and written, and must exist.
+    Both
+}
+
+fn flagsOf(way Way) u64 {
+    match way {
+        Read: 1
+        Write: 10
+        Replace: 26
+        Create: 42
+        Append: 14
+        Both: 3
+    }
+}
+
+// An open file. Any number of tasks can read and write parts of it at the same
+// time. It is closed when it and all its clones are gone, but only `Close`
+// tells whether all went well.
+@concurrent.Transferable()
+struct File {
+    asks Sender<ask>
+    key octets.Octets
+    hold Sender<bool>
+    hasSync bool
+
+    // Returns another way to the same open file.
+    fn Clone(self) own File {
+        own File {
+            asks = self.asks.clone()
+            key = self.key.Copy()
+            hold = self.hold.clone()
+            hasSync = self.hasSync
+        }
+    }
+
+    // Reads a part of any size. It has fewer bytes only when the file ends.
+    fn ReadAt(self, at u64, size usize) Task<Result<octets.Octets, Error>> {
+        spawn readPart(self.Clone(), at, size)
+    }
+
+    // Writes a part of any size.
+    fn WriteAt(self, at u64, $data octets.Octets) Task<Result<void, Error>> {
+        spawn writePart(self.Clone(), at, $data)
+    }
+
+    // Returns what is known about the file.
+    fn Facts(self) Task<Result<Facts, Error>> {
+        spawn facts(self.asks.clone(), 8, keyed(self.key))
+    }
+
+    // Cuts the file, or puts zeros at its end, until it has this size.
+    fn Resize(self, size u64) Task<Result<void, Error>> {
+        var out = sshkey.NewWriter()
+        out.Bytes(self.key)
+        out.Number(1)
+        out.Long(size)
+        spawn done(self.asks.clone(), 10, out.Data.Copy())
+    }
+
+    // Waits until the server has the file on its disk. Servers other than
+    // OpenSSH may not know how.
+    fn Sync(self) Task<Result<void, Error>> {
+        if !self.hasSync return spawn unknown()
+        var out = sshkey.NewWriter()
+        out.Text("fsync@openssh.com")
+        out.Bytes(self.key)
+        spawn done(self.asks.clone(), 200, out.Data.Copy())
+    }
+
+    // Closes the file, also for all clones. Some servers tell only here that
+    // something could not be written.
+    fn Close($self) Task<Result<void, Error>> {
+        const File { asks key hold hasSync } = self
+        spawn shut($asks, $key, $hold)
+    }
+}
+
+task openFile($handle Handle, $path String, way Way) Result<own File, Error> {
+    var out = sshkey.NewWriter()
+    out.Text(path)
+    out.Number(flagsOf(way))
+    out.Number(0)
+    const opening = spawn grab(handle.asks.clone(), 3, out.Data.Copy())
+    const opened = $opening.wait()
+    const door = opened else reason {
+        return .Err(reason)
+    }
+    const door { key hold } = door
+    .Ok(own File {
+        asks = handle.asks.clone()
+        key = key
+        hold = hold
+        hasSync = handle.hasSync
+    })
+}

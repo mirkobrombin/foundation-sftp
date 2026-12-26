@@ -1,0 +1,271 @@
+package sftp
+
+import octets
+import sshkey
+import std.collections
+import std.fs
+
+// Writes pieces to a file, one behind the other, many at the same time.
+// Returns how many bytes there were.
+task pour(
+    $file own File,
+    start u64,
+    $pieces Receiver<piece>
+) Result<u64, Error> {
+    var queue = collections.NewQueue<Receiver<answered>>()
+    var at = start
+    while true {
+        const received = pieces.receive()
+        const piece = received else {
+            return .Err(gone())
+        }
+        match piece {
+            data(data): {
+                const body = writingOf(file.key, at, data)
+                const launching = spawn launch(file.asks.clone(), 6, $body)
+                const answers = $launching.wait()
+                queue.Enqueue($answers)
+                at += u64.From(data.Len())
+            }
+            end: {
+                break
+            }
+            failed(error): {
+                return .Err(error)
+            }
+        }
+        if queue.Len() >= mostPieces() {
+            const settling = spawn settleOne(queue.Dequeue())
+            const settled = $settling.wait()
+            settled else reason {
+                return .Err(reason)
+            }
+        }
+    }
+    while !queue.IsEmpty() {
+        const settling = spawn settleOne(queue.Dequeue())
+        const settled = $settling.wait()
+        settled else reason {
+            return .Err(reason)
+        }
+    }
+    .Ok(at - start)
+}
+
+fn writingOf(key octets.Octets, at u64, data octets.Octets) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Bytes(key)
+    out.Long(at)
+    out.Bytes(data)
+    out.Data.Copy()
+}
+
+task settleOne($first Option<Receiver<answered>>) Result<void, Error> {
+    const answers = first else {
+        return .Ok
+    }
+    const waiting = spawn awaited($answers)
+    const waited = $waiting.wait()
+    const answer = waited else reason {
+        return .Err(reason)
+    }
+    verdictOf(answer)
+}
+
+// Cuts data into pieces.
+task split($data octets.Octets, $pieces Sender<piece>) void {
+    var at usize = 0
+    while at < data.Len() {
+        var end = data.Len()
+        if end - at > pieceSize() {
+            end = at + pieceSize()
+        }
+        const sent = pieces.send(.data(data = data.Part(at, end)))
+        sent else {
+            return
+        }
+        at = end
+    }
+    // Whether somebody still takes it does not matter.
+    discard pieces.send(.end)
+}
+
+task writePart(
+    $file own File,
+    at u64,
+    $data octets.Octets
+) Result<void, Error> {
+    const Channel { sender receiver } = channel<piece>(1)
+    const splitting = spawn split($data, $sender)
+    const pouring = spawn pour($file, at, $receiver)
+    const poured = $pouring.wait()
+    $splitting.wait()
+    const size = poured else reason {
+        return .Err(reason)
+    }
+    discard size
+    .Ok
+}
+
+// Writes all pieces to a file that it opens and closes.
+task pourAll(
+    $handle Handle,
+    $path String,
+    $pieces Receiver<piece>
+) Result<u64, Error> {
+    const opening = spawn openFile($handle, $path, .Replace)
+    const opened = $opening.wait()
+    const file = opened else reason {
+        return .Err(reason)
+    }
+    const pouring = spawn pour(file.Clone(), 0, $pieces)
+    const poured = $pouring.wait()
+    const closing = $file.Close()
+    const closed = $closing.wait()
+    const size = poured else reason {
+        // The first reason is the one that counts.
+        discard closed
+        return .Err(reason)
+    }
+    closed else reason {
+        return .Err(reason)
+    }
+    .Ok(size)
+}
+
+task writeAll(
+    $handle Handle,
+    $path String,
+    $data octets.Octets
+) Result<void, Error> {
+    const Channel { sender receiver } = channel<piece>(1)
+    const splitting = spawn split($data, $sender)
+    const pouring = spawn pourAll($handle, $path, $receiver)
+    const poured = $pouring.wait()
+    $splitting.wait()
+    const size = poured else reason {
+        return .Err(reason)
+    }
+    discard size
+    .Ok
+}
+
+fn here(error fs.HostError) Error {
+    match error {
+        NotFound: .Here(reason = "there is no such file")
+        Permission: .Here(reason = "this is not allowed")
+        IsDirectory: .Here(reason = "it is a folder")
+        InvalidPath: .Here(reason = "it is no plain file")
+        NotDirectory: .Here(reason = "a part of the path is no folder")
+        _: .Here(reason = "it could not be read or written")
+    }
+}
+
+// Reads a file on this side.
+task readHere($file own fs.File, $pieces Sender<piece>) void {
+    var current = file
+    while true {
+        const reading = spawn fs.ReadFileChunk($current, 32768)
+        const read = $reading.wait()
+        const fs.FileReadOutcome { File Value } = read
+        current = File
+        const found = Value else reason {
+            // Whether somebody still takes it does not matter.
+            discard pieces.send(.failed(error = here(reason)))
+            return
+        }
+        const data = found else {
+            // The same here.
+            discard pieces.send(.end)
+            return
+        }
+        const sent = pieces.send(.data(data = octets.FromBytes(data)))
+        sent else {
+            return
+        }
+    }
+}
+
+task upload(
+    $handle Handle,
+    $source String,
+    $path String
+) Result<u64, Error> {
+    const opening = spawn fs.OpenFile($source, .Read)
+    const opened = $opening.wait()
+    const file = opened else reason {
+        return .Err(here(reason))
+    }
+    const Channel { sender receiver } = channel<piece>(8)
+    const reading = spawn readHere($file, $sender)
+    const pouring = spawn pourAll($handle, $path, $receiver)
+    const poured = $pouring.wait()
+    $reading.wait()
+    poured
+}
+
+// Writes a file on this side.
+task writeHere(
+    $target String,
+    $pieces Receiver<piece>
+) Result<u64, Error> {
+    const opening = spawn fs.OpenFile($target, .Truncate)
+    const opened = $opening.wait()
+    const file = opened else reason {
+        return .Err(here(reason))
+    }
+    var current = file
+    var size u64 = 0
+    while true {
+        const received = pieces.receive()
+        const piece = received else {
+            return .Err(gone())
+        }
+        match piece {
+            data(data): {
+                size += u64.From(data.Len())
+                const writing = spawn fs.WriteFileChunk($current, data.Bytes())
+                const written = $writing.wait()
+                const fs.FileOutcome { File Value } = written
+                current = File
+                Value else reason {
+                    return .Err(here(reason))
+                }
+            }
+            end: {
+                break
+            }
+            failed(error): {
+                return .Err(error)
+            }
+        }
+    }
+    const closed = current.Close() else reason {
+        return .Err(here(reason))
+    }
+    discard closed
+    .Ok(size)
+}
+
+task download(
+    $handle Handle,
+    $path String,
+    $target String
+) Result<u64, Error> {
+    const opening = spawn openFile($handle, $path, .Read)
+    const opened = $opening.wait()
+    const file = opened else reason {
+        return .Err(reason)
+    }
+    const Channel { sender receiver } = channel<piece>(8)
+    const most u64 = 18446744073709551615
+    const flowing = spawn flow(file.Clone(), 0, most, $sender)
+    const writing = spawn writeHere($target, $receiver)
+    const written = $writing.wait()
+    $flowing.wait()
+    const closing = $file.Close()
+    const closed = $closing.wait()
+    // All that it had is here already.
+    discard closed
+    written
+}

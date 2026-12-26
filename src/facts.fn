@@ -1,0 +1,159 @@
+package sftp
+
+import sshkey
+import std.concurrent
+import std.text
+
+// What a server knows about a file. What it does not tell is zero.
+@concurrent.Transferable()
+struct Facts {
+    // Counts the bytes.
+    Size u64
+    // Holds the kind of the file and who may do what, as Unix has them.
+    Mode u64
+    // Holds the number of the user whose it is.
+    Owner u64
+    // Holds the number of its group.
+    Group u64
+    // Tells when it was read last, in seconds since 1970.
+    Accessed u64
+    // Tells when it was changed last, in seconds since 1970.
+    Changed u64
+
+    // Tells whether this is a folder.
+    fn IsFolder(self) bool {
+        kindOf(self.Mode) == 4
+    }
+
+    // Tells whether this is a plain file.
+    fn IsFile(self) bool {
+        kindOf(self.Mode) == 8
+    }
+
+    // Tells whether this is a link to another file.
+    fn IsLink(self) bool {
+        kindOf(self.Mode) == 10
+    }
+
+    // Returns who may do what, such as 420 for 644 in octal digits.
+    fn Rights(self) u64 {
+        self.Mode % 4096
+    }
+
+    // Returns the same again.
+    fn Copy(self) Facts {
+        Facts {
+            Size = self.Size
+            Mode = self.Mode
+            Owner = self.Owner
+            Group = self.Group
+            Accessed = self.Accessed
+            Changed = self.Changed
+        }
+    }
+}
+
+@total
+fn kindOf(mode u64) u64
+{
+    mode / 4096 % 16
+}
+
+// A file in a folder.
+@concurrent.Transferable()
+struct Entry {
+    // Holds the name without the folder.
+    Name String
+    // Holds what the server knows about it. A link is not followed.
+    Facts Facts
+
+    // Returns the same again.
+    fn Copy(self) Entry {
+        Entry { Name = text.Copy(self.Name) Facts = self.Facts.Copy() }
+    }
+}
+
+fn noFacts() Facts {
+    Facts {
+        Size = 0
+        Mode = 0
+        Owner = 0
+        Group = 0
+        Accessed = 0
+        Changed = 0
+    }
+}
+
+fn readFacts(&from sshkey.Reader) Option<Facts> {
+    const flags = from.Number() else {
+        return .None
+    }
+    var out = noFacts()
+    if (flags & 1) != 0 {
+        const size = from.Long() else {
+            return .None
+        }
+        out.Size = size
+    }
+    if (flags & 2) != 0 {
+        const both = pairIn(&from) else {
+            return .None
+        }
+        out.Owner = both.first
+        out.Group = both.second
+    }
+    if (flags & 4) != 0 {
+        const mode = from.Number() else {
+            return .None
+        }
+        out.Mode = mode
+    }
+    readTimes(&from, flags, $out)
+}
+
+struct pair {
+    first u64
+    second u64
+}
+
+fn pairIn(&from sshkey.Reader) Option<pair> {
+    const first = from.Number() else {
+        return .None
+    }
+    const second = from.Number() else {
+        return .None
+    }
+    .Some(pair { first = first second = second })
+}
+
+fn readTimes(
+    &from sshkey.Reader,
+    flags u64,
+    $facts Facts
+) Option<Facts> {
+    var out = facts
+    if (flags & 8) != 0 {
+        const both = pairIn(&from) else {
+            return .None
+        }
+        out.Accessed = both.first
+        out.Changed = both.second
+    }
+    if (flags & 2147483648) == 0 return .Some(out)
+    const count = from.Number() else {
+        return .None
+    }
+    var left = count
+    while left > 0 {
+        const name = from.Bytes() else {
+            return .None
+        }
+        const value = from.Bytes() else {
+            return .None
+        }
+        discard name
+        discard value
+        left -= 1
+    }
+    .Some(out)
+}

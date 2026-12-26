@@ -1,0 +1,211 @@
+package sftp
+
+import octets
+import sshkey
+import std.collections
+
+// Each request asks for this many bytes, which every server allows. Many are
+// on their way at the same time.
+fn pieceSize() usize {
+    32768
+}
+
+fn mostPieces() i32 {
+    64
+}
+
+// A piece of a file that was asked for.
+struct wanted {
+    at u64
+    size usize
+    answers Receiver<answered>
+}
+
+// A piece that has come, or the last word.
+enum piece {
+    data(data octets.Octets)
+    end
+    failed(error Error)
+}
+
+// Asks for a part of an open file.
+task want(
+    $asks Sender<ask>,
+    $key octets.Octets,
+    at u64,
+    size usize
+) wanted {
+    var out = sshkey.NewWriter()
+    out.Bytes(key)
+    out.Long(at)
+    out.Number(u64.From(size))
+    const launching = spawn launch($asks, 5, out.Data.Copy())
+    const answers = $launching.wait()
+    wanted { at = at size = size answers = answers }
+}
+
+// Waits for a piece. A server may send less than it was asked for, though the
+// file goes on, so this asks again until the piece is whole or the file ends.
+task whole($asks Sender<ask>, $key octets.Octets, $first wanted) piece {
+    var out = octets.New()
+    var next = first
+    const at = next.at
+    const size = next.size
+    while true {
+        const wanted { at as here size as asked answers } = next
+        const waiting = spawn awaited($answers)
+        const result = $waiting.wait()
+        const answer = result else reason {
+            return .failed(error = reason)
+        }
+        if isEnd(answer) break
+        if answer.kind != 103 return .failed(error = reasonIn(answer))
+        var from = sshkey.NewReader(answer.body.Copy())
+        const data = from.Bytes() else {
+            return .failed(error = .Damaged)
+        }
+        if data.IsEmpty() || data.Len() > size - out.Len() {
+            return .failed(error = .Damaged)
+        }
+        out.Add(data)
+        if out.Len() == size break
+        const more = at + u64.From(out.Len())
+        const asking =
+            spawn want(asks.clone(), key.Copy(), more, size - out.Len())
+        const again = $asking.wait()
+        next = again
+    }
+    if out.IsEmpty() return .end
+    .data(data = out)
+}
+
+// Reads a file from a place on and gives its pieces in order, until it ends or
+// until nobody takes them any more. It asks for more at the same time when the
+// file turns out to be long.
+task flow(
+    $file own File,
+    start u64,
+    limit u64,
+    $pieces Sender<piece>
+) void {
+    var queue = collections.NewQueue<wanted>()
+    var at = start
+    var left = limit
+    var most i32 = 1
+    var isOver = false
+    while !isOver {
+        while queue.Len() < most && left > 0 {
+            var size = pieceSize()
+            if left < u64.From(size) {
+                size = usize.From(left)
+            }
+            const asking =
+                spawn want(file.asks.clone(), file.key.Copy(), at, size)
+            const asked = $asking.wait()
+            queue.Enqueue($asked)
+            at += u64.From(size)
+            left -= u64.From(size)
+        }
+        const first = queue.Dequeue() else {
+            // The limit is reached.
+            break
+        }
+        const size = first.size
+        const waiting =
+            spawn whole(file.asks.clone(), file.key.Copy(), $first)
+        const piece = $waiting.wait()
+        isOver = lengthOf(piece) < size
+        const isLast = !isData(piece)
+        const sent = pieces.send(piece)
+        sent else {
+            return
+        }
+        if isLast return
+        if most < mostPieces() {
+            most *= 2
+        }
+    }
+    // Whether somebody still takes it does not matter.
+    discard pieces.send(.end)
+}
+
+fn isData(piece piece) bool {
+    match piece {
+        data(data): true
+        _: false
+    }
+}
+
+fn lengthOf(piece piece) usize {
+    match piece {
+        data(data): data.Len()
+        _: 0
+    }
+}
+
+// Reads up to a number of bytes from a place on.
+task readPart(
+    $file own File,
+    at u64,
+    size usize
+) Result<octets.Octets, Error> {
+    const Channel { sender receiver } = channel<piece>(1)
+    const flowing = spawn flow($file, at, u64.From(size), $sender)
+    const collecting = spawn collect($receiver, size)
+    const collected = $collecting.wait()
+    $flowing.wait()
+    collected
+}
+
+task collect(
+    $pieces Receiver<piece>,
+    limit usize
+) Result<octets.Octets, Error> {
+    var out = octets.New()
+    while true {
+        const received = pieces.receive()
+        const piece = received else {
+            break
+        }
+        match piece {
+            data(data): {
+                if data.Len() > limit - out.Len() return .Err(.TooLarge)
+                out.Add(data)
+            }
+            end: {
+                return .Ok(out)
+            }
+            failed(error): {
+                return .Err(error)
+            }
+        }
+    }
+    .Err(gone())
+}
+
+task readAll(
+    $handle Handle,
+    $path String,
+    limit usize
+) Result<octets.Octets, Error> {
+    const opening = spawn openFile($handle, $path, .Read)
+    const opened = $opening.wait()
+    const file = opened else reason {
+        return .Err(reason)
+    }
+    const Channel { sender receiver } = channel<piece>(1)
+    // One byte more tells whether the file is too large.
+    var most = u64.From(limit)
+    if most < 18446744073709551615 {
+        most += 1
+    }
+    const flowing = spawn flow(file.Clone(), 0, most, $sender)
+    const collecting = spawn collect($receiver, limit)
+    const collected = $collecting.wait()
+    $flowing.wait()
+    const closing = $file.Close()
+    const closed = $closing.wait()
+    // All that it had is here already.
+    discard closed
+    collected
+}

@@ -1,0 +1,348 @@
+package sftp
+
+import crew
+import octets
+import ssh
+import sshkey
+import vec
+
+// A request on its way.
+struct ask {
+    kind u64
+    // Holds all that comes behind the number of the request.
+    body octets.Octets
+    reply Sender<answered>
+    // Comes with a request that opens something.
+    grip Option<grip>
+}
+
+// Tells how long something that is opened stays open. When nobody holds the
+// other end any more, it is closed, whatever became of those who opened it.
+struct grip {
+    life Receiver<bool>
+    asks Sender<ask>
+}
+
+// Something that is open.
+struct held {
+    key octets.Octets
+    grip grip
+}
+
+struct answered {
+    result Result<answer, Error>
+}
+
+struct answer {
+    kind u64
+    body octets.Octets
+}
+
+struct waiter {
+    id u64
+    reply Sender<answered>
+    grip Option<grip>
+}
+
+// What is known about a session. It never waits.
+struct desk {
+    waiters vec.Vec<waiter>
+    nextId u64
+    data octets.Octets
+    at usize
+    isDamaged bool
+    // Holds the answers that can be given.
+    ready vec.Vec<settled>
+    // Holds what was opened since the last time.
+    fresh vec.Vec<held>
+}
+
+struct settled {
+    reply Sender<answered>
+    answered answered
+}
+
+fn newDesk() desk {
+    desk {
+        waiters = vec.New<waiter>()
+        nextId = 1
+        data = octets.New()
+        at = 0
+        isDamaged = false
+        ready = vec.New<settled>()
+        fresh = vec.New<held>()
+    }
+}
+
+methods desk {
+    // Notes who waits for the answer, and returns the request as it is sent.
+    fn begin(&self, $ask ask) octets.Octets {
+        const ask { kind body reply grip } = ask
+        const id = self.nextId
+        self.nextId = (id + 1) % 4294967296
+        self.waiters.Push(waiter { id = id reply = reply grip = grip })
+        frame(kind, id, body)
+    }
+
+    // Takes bytes from the server, and gives whole answers to those who wait.
+    fn take(&self, data octets.Octets) void {
+        self.data.Add(data)
+        while !self.isDamaged && self.data.Len() - self.at >= 4 {
+            const size = usize.From(self.data.Big(self.at, 4))
+            // OpenSSH sends no more either.
+            if size < 5 || size > 262144 {
+                self.isDamaged = true
+                break
+            }
+            const start = self.at + 4
+            if self.data.Len() - start < size {
+                break
+            }
+            const kind = self.data.At(start)
+            const id = self.data.Big(start + 1, 4)
+            const body = self.data.Part(start + 5, start + size)
+            self.at = start + size
+            self.settle(id, answer { kind = kind body = body })
+        }
+        if self.at == self.data.Len() || self.at > 1048576 {
+            self.data = self.data.Part(self.at, self.data.Len())
+            self.at = 0
+        }
+    }
+
+    fn settle(&self, id u64, $answer answer) void {
+        var place Option<usize> = .None
+        self.waiters.Each(fn(at usize, one waiter) void capture(id, &place) {
+            if one.id == id && place.IsNone() {
+                place = .Some(at)
+            }
+        })
+        const at = place else {
+            self.isDamaged = true
+            return
+        }
+        const found = self.waiters.Remove(at) else {
+            return
+        }
+        const waiter { id as same reply grip } = found
+        self.note(answer, $grip)
+        self.ready.Push(settled {
+            reply = reply
+            answered = answered { result = .Ok(answer) }
+        })
+    }
+
+    // Notes what was opened.
+    fn note(&self, answer answer, $grip Option<grip>) void {
+        const found = grip else {
+            return
+        }
+        const key = keyIn(answer) else {
+            return
+        }
+        self.fresh.Push(held { key = key grip = found })
+    }
+
+    // Tells all who wait that nothing more comes.
+    fn fail(&self, reason Error) void {
+        while !self.waiters.IsEmpty() {
+            const next = self.waiters.Pop() else {
+                return
+            }
+            const waiter { id reply grip } = next
+            self.ready.Push(settled {
+                reply = reply
+                answered = answered { result = .Err(copyError(reason)) }
+            })
+        }
+    }
+
+    fn takeReady(&self) vec.Vec<settled> {
+        replace self.ready with vec.New<settled>()
+    }
+}
+
+// Returns the key of an open file or folder.
+fn keyIn(answer answer) Option<octets.Octets> {
+    if answer.kind != 102 return .None
+    var from = sshkey.NewReader(answer.body.Copy())
+    from.Bytes()
+}
+
+// Closes something when nobody holds it any more.
+task guard($held held) void {
+    const held { key grip } = held
+    const grip { life asks } = grip
+    const received = life.receive()
+    const isClosed = received else {
+        const launching = spawn launch($asks, 4, keyed(key))
+        const answers = $launching.wait()
+        discard answers
+        return
+    }
+    discard isClosed
+}
+
+fn frame(kind u64, id u64, body octets.Octets) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Number(u64.From(body.Len() + 5))
+    out.Byte(kind)
+    out.Number(id)
+    out.Data.Add(body)
+    out.Data.Copy()
+}
+
+// Sends the requests, so that answers can be taken in the meantime.
+task post($input ssh.Input, $requests Receiver<octets.Octets>) void {
+    while true {
+        const received = requests.receive()
+        const request = received else {
+            return
+        }
+        const writing = input.Write($request)
+        const written = $writing.wait()
+        written else {
+            // The answers end too, and that is where all hear of it.
+            return
+        }
+    }
+}
+
+// Tells why a session has ended.
+fn endOf(part ssh.Part) Option<Error> {
+    match part {
+        End(exit): .Some(.Lost(reason = "the server has ended it"))
+        Failed(error): .Some(.Lost(reason = ssh.Reason(error)))
+        _: .None
+    }
+}
+
+// Brings requests to a server and answers back, until nobody asks any more.
+task talk(
+    $session ssh.Session,
+    $first octets.Octets,
+    $asks Receiver<ask>
+) void {
+    const ssh.Session { Parts Input Life } = session
+    // This never fills up, so that answers are taken at all times. How much
+    // waits is up to those who ask, for they wait for answers.
+    const Channel { sender as requests receiver as outbox } =
+        channel<octets.Octets>(4294967296)
+    const posting = spawn post($Input, $outbox)
+    const serving = spawn serve($Parts, $first, $asks, $requests)
+    $serving.wait()
+    // With this, what waits to be sent ends too.
+    discard Life
+    $posting.wait()
+}
+
+task serve(
+    $parts Receiver<ssh.Part>,
+    $first octets.Octets,
+    $asks Receiver<ask>,
+    $requests Sender<octets.Octets>
+) void {
+    var desk = newDesk()
+    desk.take(first)
+    const keeper = crew.Keep()
+    const tasks = keeper.Tasks.clone()
+    var why = Error.Lost(reason = "it was closed")
+    var inbox = asks
+    const Channel { sender as quiet receiver as silence } = channel<ask>(1)
+    var spare = Option<Receiver<ask>>.Some(silence)
+    var isOver = false
+    while !isOver && (spare.IsSome() || !desk.waiters.IsEmpty()) {
+        select {
+            const ask = inbox.receive(): {
+                // Whether this works is seen when the parts end.
+                discard requests.send(desk.begin($ask))
+            }
+            const part = parts.receive(): {
+                match endOf(part) {
+                    Some(reason): {
+                        why = reason
+                        isOver = true
+                    }
+                    None: {
+                        desk.take(dataIn(part))
+                    }
+                }
+            }
+            else error: {
+                // Nobody asks any more, or the session itself is gone.
+                const other = replace spare with .None
+                match other {
+                    Some(empty): {
+                        inbox = empty
+                    }
+                    None: {
+                        isOver = true
+                    }
+                }
+            }
+        }
+        if desk.isDamaged {
+            why = .Damaged
+            isOver = true
+        }
+        const giving = spawn give(desk.takeReady())
+        $giving.wait()
+        const fresh = replace desk.fresh with vec.New<held>()
+        const guarding = spawn guardAll($fresh, tasks.clone())
+        $guarding.wait()
+    }
+    discard tasks
+    discard quiet
+    desk.fail(why)
+    const ending = spawn give(desk.takeReady())
+    $ending.wait()
+    const refusing = spawn refuse($inbox, $why)
+    $refusing.wait()
+    const resting = $keeper.Close()
+    $resting.wait()
+}
+
+task guardAll($fresh vec.Vec<held>, $tasks Sender<Task<void>>) void {
+    var left = fresh
+    while !left.IsEmpty() {
+        const next = left.Pop() else {
+            return
+        }
+        const started = tasks.send(spawn guard($next))
+        started else {
+            return
+        }
+    }
+}
+
+// Answers those who ask when the session is over.
+task refuse($asks Receiver<ask>, $why Error) void {
+    while true {
+        const received = asks.receive()
+        const ask = received else {
+            return
+        }
+        const ask { kind body reply grip } = ask
+        // Whoever has asked may be gone.
+        discard reply.send(answered { result = .Err(copyError(why)) })
+    }
+}
+
+fn dataIn(part ssh.Part) octets.Octets {
+    match part {
+        Out(data): data.Copy()
+        _: octets.New()
+    }
+}
+
+task give($ready vec.Vec<settled>) void {
+    var left = ready
+    while !left.IsEmpty() {
+        const next = left.Pop() else {
+            return
+        }
+        const settled { reply answered } = next
+        // Whoever has asked may be gone.
+        discard reply.send(answered)
+    }
+}

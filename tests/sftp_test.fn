@@ -1,0 +1,611 @@
+package sftp
+
+import octets
+import ssh
+import sshkey
+import std.format
+import std.fs
+import std.text
+import vec
+
+// A server with a few files in its memory. It sends little at once, so that
+// reading has to ask again.
+struct shelf {
+    names vec.Vec<String>
+    files vec.Vec<octets.Octets>
+    // Holds the names of what is open. A key is a place in it.
+    open vec.Vec<String>
+    count u64
+    // Counts the files that were listed since the folder was opened.
+    listed usize
+}
+
+methods shelf {
+    fn find(self, name String) Option<usize> {
+        var out Option<usize> = .None
+        self.names.Each(fn(at usize, one String) void capture(name, &out) {
+            if text.Equal(one, name) {
+                out = .Some(at)
+            }
+        })
+        out
+    }
+
+    fn put(&self, name String, $data octets.Octets) void {
+        const at = self.find(name) else {
+            self.names.Push(text.Copy(name))
+            self.files.Push($data)
+            return
+        }
+        // It is there.
+        discard self.files.Put(at, $data)
+    }
+
+    fn get(self, name String) Option<octets.Octets> {
+        const at = self.find(name) else {
+            return .None
+        }
+        self.files.At(at, fn(one octets.Octets) octets.Octets { one.Copy() })
+    }
+
+    // Answers a request.
+    fn answer(&self, kind u64, id u64, &from sshkey.Reader) octets.Octets {
+        const first = from.Bytes() else {
+            return status(id, 5, "nothing there")
+        }
+        const name = textOf(first)
+        if kind == 3 return self.begin(id, name, &from)
+        if kind == 4 return self.end(id)
+        if kind == 5 return self.read(id, name, &from)
+        if kind == 6 return self.write(id, name, &from)
+        self.other(kind, id, name)
+    }
+
+    fn other(&self, kind u64, id u64, name String) octets.Octets {
+        if kind == 17 return self.facts(id, name)
+        if kind == 11 {
+            self.count += 1
+            self.listed = 0
+            return key(id, "folder")
+        }
+        if kind == 12 return self.list(id)
+        if kind == 14 return status(id, 3, "")
+        if kind == 13 return status(id, 4, "it is busy")
+        status(id, 8, "what?")
+    }
+
+    fn begin(
+        &self,
+        id u64,
+        name String,
+        &from sshkey.Reader
+    ) octets.Octets {
+        const flags = from.Number() else {
+            return status(id, 5, "no flags")
+        }
+        if (flags & 1) != 0 && self.find(name).IsNone() {
+            return status(id, 2, "No such file")
+        }
+        if (flags & 16) != 0 {
+            self.put(name, octets.New())
+        }
+        self.count += 1
+        key(id, name)
+    }
+
+    fn end(&self, id u64) octets.Octets {
+        self.count -= 1
+        status(id, 0, "")
+    }
+
+    fn read(
+        &self,
+        id u64,
+        name String,
+        &from sshkey.Reader
+    ) octets.Octets {
+        const at = from.Long() else {
+            return status(id, 5, "")
+        }
+        const size = from.Number() else {
+            return status(id, 5, "")
+        }
+        const data = self.get(name) else {
+            return status(id, 4, "")
+        }
+        const start = usize.From(at)
+        if start >= data.Len() return status(id, 1, "End of file")
+        var end = data.Len()
+        if end - start > usize.From(size) {
+            end = start + usize.From(size)
+        }
+        if end - start > 20000 {
+            end = start + 20000
+        }
+        var out = sshkey.NewWriter()
+        out.Bytes(data.Part(start, end))
+        frame(103, id, out.Data)
+    }
+
+    fn write(
+        &self,
+        id u64,
+        name String,
+        &from sshkey.Reader
+    ) octets.Octets {
+        const at = from.Long() else {
+            return status(id, 5, "")
+        }
+        const data = from.Bytes() else {
+            return status(id, 5, "")
+        }
+        if name == "full" && at > 100000 {
+            return status(id, 4, "no space left")
+        }
+        const found = self.get(name) else {
+            return status(id, 4, "")
+        }
+        var file = found
+        const start = usize.From(at)
+        if file.Len() < start + data.Len() {
+            file.Resize(start + data.Len(), 0)
+        }
+        var next = file.Part(0, start)
+        next.Add(data)
+        next.Add(file.Part(start + data.Len(), file.Len()))
+        self.put(name, $next)
+        status(id, 0, "")
+    }
+
+    fn facts(self, id u64, name String) octets.Octets {
+        const data = self.get(name) else {
+            return status(id, 2, "")
+        }
+        var out = sshkey.NewWriter()
+        out.Number(2147483663)
+        out.Long(u64.From(data.Len()))
+        out.Number(1000)
+        out.Number(100)
+        out.Number(33188)
+        out.Number(5)
+        out.Number(6)
+        out.Number(1)
+        out.Text("more@example")
+        out.Text("of it")
+        frame(105, id, out.Data)
+    }
+
+    fn list(&self, id u64) octets.Octets {
+        if self.listed == self.names.Len() return status(id, 1, "")
+        const at = self.listed
+        self.listed += 1
+        const name = self.names.At(at, fn(one String) String {
+            text.Copy(one)
+        }) else {
+            return status(id, 4, "")
+        }
+        var out = sshkey.NewWriter()
+        out.Number(2)
+        out.Text(".")
+        out.Text("a line")
+        out.Number(0)
+        out.Text(name)
+        out.Text("a line")
+        out.Number(4)
+        out.Number(33188)
+        frame(104, id, out.Data)
+    }
+}
+
+fn status(id u64, code u64, words String) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Number(code)
+    out.Text(words)
+    out.Text("")
+    frame(101, id, out.Data)
+}
+
+fn key(id u64, name String) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Text(name)
+    frame(102, id, out.Data)
+}
+
+// Answers until nobody asks any more, and returns how many files are open then.
+task answerAll(
+    $requests Receiver<octets.Octets>,
+    $parts Sender<ssh.Part>
+) u64 {
+    var shelf = shelf {
+        names = vec.New<String>()
+        files = vec.New<octets.Octets>()
+        open = vec.New<String>()
+        count = 0
+        listed = 0
+    }
+    while true {
+        const received = requests.receive()
+        const request = received else {
+            return shelf.count
+        }
+        const kind = request.At(4)
+        const id = request.Big(5, 4)
+        var from = sshkey.NewReader(request.Part(9, request.Len()))
+        if kind == 19 {
+            // It stops in the middle of an answer.
+            discard parts.send(.Out(data = request.Part(0, 6)))
+            // The other side may be gone.
+            discard parts.send(.End(exit = .Code(number = 1)))
+            return shelf.count
+        }
+        if kind == 16 {
+            // This is an answer that nobody has asked for.
+            discard parts.send(.Out(data = status(id + 1, 0, "")))
+            continue
+        }
+        const answer = shelf.answer(kind, id, &from)
+        // The pieces do not fit the messages.
+        const half = answer.Len() / 2
+        const first = parts.send(.Out(data = answer.Part(0, half)))
+        first else {
+            return shelf.count
+        }
+        const rest = parts.send(
+            .Out(data = answer.Part(half, answer.Len()))
+        )
+        rest else {
+            return shelf.count
+        }
+    }
+    0
+}
+
+struct stage {
+    files Handle
+    serving Task<void>
+    answering Task<u64>
+}
+
+fn newStage() stage {
+    const Channel { sender as asks receiver as inbox } = channel<ask>(16)
+    const Channel { sender as requests receiver as outbox } =
+        channel<octets.Octets>(4096)
+    const Channel { sender as parts receiver as taken } =
+        channel<ssh.Part>(1)
+    stage {
+        files = Handle { asks = asks hasReplace = false hasSync = false }
+        serving = spawn serve($taken, octets.New(), $inbox, $requests)
+        answering = spawn answerAll($outbox, $parts)
+    }
+}
+
+// Ends all, and returns how many files are still open there.
+task finish($stage stage) u64 {
+    const stage { files serving answering } = stage
+    discard files
+    $serving.wait()
+    const count = $answering.wait()
+    count
+}
+
+fn pattern(size usize) octets.Octets {
+    var out = octets.New()
+    var at u64 = 0
+    while out.Len() < size {
+        out.AddText(format.U64(at) + ",")
+        at += 1
+    }
+    out.Part(0, size)
+}
+
+fn wordsOf(outcome Result<octets.Octets, Error>, data octets.Octets) String {
+    match outcome {
+        Ok(found): {
+            if found.Equal(data) return "same"
+            return "other"
+        }
+        Err(reason): Reason(reason)
+    }
+}
+
+fn verdict(outcome Result<void, Error>) String {
+    match outcome {
+        Ok: "ok"
+        Err(reason): Reason(reason)
+    }
+}
+
+// Writes a file of a size and reads it again.
+task tryBoth(size usize) String {
+    const stage = newStage()
+    const data = pattern(size)
+    const writing = stage.files.Write("a", data.Copy())
+    const written = $writing.wait()
+    const reading = stage.files.Read("a", size)
+    const read = $reading.wait()
+    var limit = size
+    if size > 0 {
+        limit = size - 1
+    }
+    const more = stage.files.Read("a", limit)
+    const refused = $more.wait()
+    const ending = spawn finish($stage)
+    const count = $ending.wait()
+    verdict(written) + ", " + wordsOf(read, data) + ", " +
+        wordsOf(refused, data) + ", " + format.U64(count)
+}
+
+test "files come back as they were written" {
+    const least usize = 1
+    const sizes = [least, 19999, 20001, 32768, 32769, 1000000]
+    for size in sizes {
+        const trying = spawn tryBoth(size)
+        const tried = $trying.wait()
+        expect(tried == "ok, same, the file is too large, 0")
+    }
+    const empty = spawn tryBoth(0)
+    const nothing = $empty.wait()
+    expect(nothing == "ok, same, same, 0")
+}
+
+task tryErrors() String {
+    const stage = newStage()
+    const reading = stage.files.Read("nope", 10)
+    const read = $reading.wait()
+    var out = wordsOf(read, octets.New())
+    const making = stage.files.MakeFolder("x")
+    const made = $making.wait()
+    out += "; " + verdict(made)
+    const removing = stage.files.Remove("x")
+    const removed = $removing.wait()
+    out += "; " + verdict(removed)
+    const linking = stage.files.Link("x", "y")
+    const linked = $linking.wait()
+    out += "; " + verdict(linked)
+    const replacing = stage.files.Replace("x", "y")
+    const replaced = $replacing.wait()
+    out += "; " + verdict(replaced)
+    const writing = stage.files.Write("full", pattern(5000000))
+    const written = $writing.wait()
+    out += "; " + verdict(written)
+    const ending = spawn finish($stage)
+    const count = $ending.wait()
+    out + "; " + format.U64(count)
+}
+
+test "servers say why something fails" {
+    const trying = spawn tryErrors()
+    const tried = $trying.wait()
+    const wanted = "there is no such file; this is not allowed; " +
+        "the server failed: it is busy; the server cannot do this; " +
+        "the server cannot do this; the server failed: no space left; 0"
+    expect(tried == wanted)
+}
+
+task tryParts() String {
+    const stage = newStage()
+    const opening = stage.files.Open("b", .Replace)
+    const opened = $opening.wait()
+    const file = opened else reason {
+        return Reason(reason)
+    }
+    const late = file.WriteAt(100000, octets.FromText("end"))
+    const first = $late.wait()
+    const early = file.WriteAt(0, pattern(50000))
+    const second = $early.wait()
+    var out = verdict(first) + ", " + verdict(second)
+    const reading = file.ReadAt(1000, 45000)
+    const read = $reading.wait()
+    out += ", " + wordsOf(read, pattern(50000).Part(1000, 46000))
+    const over = file.ReadAt(100002, 10)
+    const last = $over.wait()
+    out += ", " + wordsOf(last, octets.FromText("d"))
+    const behind = file.ReadAt(200000, 10)
+    const none = $behind.wait()
+    out += ", " + wordsOf(none, octets.New())
+    const syncing = file.Sync()
+    const synced = $syncing.wait()
+    out += ", " + verdict(synced)
+    const closing = $file.Close()
+    const closed = $closing.wait()
+    out += ", " + verdict(closed)
+    const asking = stage.files.Facts("b")
+    const asked = $asking.wait()
+    const facts = asked else reason {
+        return Reason(reason)
+    }
+    out += ", " + format.U64(facts.Size) + " " + format.U64(facts.Rights()) +
+        " " + format.U64(facts.Owner) + " " + format.U64(facts.Changed)
+    expect(facts.IsFile() && !facts.IsFolder() && !facts.IsLink())
+    const ending = spawn finish($stage)
+    const count = $ending.wait()
+    out + ", " + format.U64(count)
+}
+
+test "parts of files can be read and written" {
+    const trying = spawn tryParts()
+    const tried = $trying.wait()
+    const wanted = "ok, ok, same, same, same, the server cannot do this, " +
+        "ok, 100003 420 1000 6, 0"
+    expect(tried == wanted)
+}
+
+task tryList() String {
+    const stage = newStage()
+    const names = ["one", "two", "three"]
+    for name in names {
+        const writing = stage.files.Write(name, octets.New())
+        const written = $writing.wait()
+        written else {
+            return "not written"
+        }
+    }
+    const listing = stage.files.List(".")
+    const listed = $listing.wait()
+    const entries = listed else reason {
+        return Reason(reason)
+    }
+    var out = ""
+    entries.Each(fn(at usize, one Entry) void capture(&out) {
+        out += one.Name + " "
+    })
+    const ending = spawn finish($stage)
+    const count = $ending.wait()
+    out + format.U64(count)
+}
+
+test "folders are listed without the dots" {
+    const trying = spawn tryList()
+    const tried = $trying.wait()
+    expect(tried == "one two three 0")
+}
+
+// Drops an open file without closing it.
+task tryDrop() u64 {
+    const stage = newStage()
+    const opening = stage.files.Open("c", .Replace)
+    const opened = $opening.wait()
+    const file = opened else {
+        return 99
+    }
+    const other = file.Clone()
+    discard file
+    const writing = other.WriteAt(0, octets.FromText("x"))
+    const written = $writing.wait()
+    written else {
+        return 98
+    }
+    discard other
+    const ending = spawn finish($stage)
+    const count = $ending.wait()
+    count
+}
+
+test "files are closed when nobody holds them" {
+    const trying = spawn tryDrop()
+    const count = $trying.wait()
+    expect(count == 0)
+}
+
+task tryEnd() String {
+    const stage = newStage()
+    const asking = stage.files.Target("x")
+    const asked = $asking.wait()
+    const target = asked else reason {
+        const later = stage.files.Remove("x")
+        const removed = $later.wait()
+        const ending = spawn finish($stage)
+        const count = $ending.wait()
+        discard count
+        return Reason(reason) + "; " + verdict(removed)
+    }
+    target
+}
+
+task tryStray() String {
+    const stage = newStage()
+    const asking = stage.files.Whole("x")
+    const asked = $asking.wait()
+    const ending = spawn finish($stage)
+    const count = $ending.wait()
+    discard count
+    const target = asked else reason {
+        return Reason(reason)
+    }
+    target
+}
+
+test "all hear of it when the session ends" {
+    const trying = spawn tryEnd()
+    const tried = $trying.wait()
+    const words = "the session is over: the server has ended it"
+    expect(tried == words + "; " + words)
+    const straying = spawn tryStray()
+    const strayed = $straying.wait()
+    expect(strayed == "the server does not speak SFTP as it should")
+}
+
+task tryCopies($folder String) String {
+    const stage = newStage()
+    const source = folder + "/source"
+    const target = folder + "/target"
+    const words = textOf(pattern(300000))
+    const made = fs.WriteTextAtomic(source, words, 1000000)
+    made else {
+        return "cannot write here"
+    }
+    const uploading = stage.files.Upload(source, "copy")
+    const uploaded = $uploading.wait()
+    const up = uploaded else reason {
+        return Reason(reason)
+    }
+    const downloading = stage.files.Download("copy", target)
+    const downloaded = $downloading.wait()
+    const down = downloaded else reason {
+        return Reason(reason)
+    }
+    const back = fs.ReadTextSync(target, 1000000) else {
+        return "cannot read here"
+    }
+    const missing = stage.files.Upload(folder + "/nope", "copy")
+    const refused = $missing.wait()
+    const ending = spawn finish($stage)
+    const count = $ending.wait()
+    const some = refused else reason {
+        if back != words return "other"
+        return format.U64(up) + " " + format.U64(down) + " " +
+            format.U64(count) + " " + Reason(reason)
+    }
+    format.U64(some)
+}
+
+test "files are copied to and from this side" {
+    const folder = fs.CreateTempDirectory("/tmp", "sftp") else {
+        panic("no folder")
+    }
+    const trying = spawn tryCopies(text.Copy(folder))
+    const tried = $trying.wait()
+    const names = ["/source", "/target"]
+    for name in names {
+        const removed = fs.RemoveFile(folder + name)
+        removed else {
+            panic("cannot clean up")
+        }
+    }
+    const cleaned = fs.RemoveEmptyDirectory(folder)
+    cleaned else {
+        panic("cannot clean up")
+    }
+    const words = "the file on this side: there is no such file"
+    expect(tried == "300000 300000 0 " + words)
+}
+
+test "greetings tell what a server knows" {
+    var body = sshkey.NewWriter()
+    body.Byte(2)
+    body.Number(3)
+    body.Text("posix-rename@openssh.com")
+    body.Text("1")
+    body.Text("fsync@openssh.com")
+    body.Text("2")
+    var all = sshkey.NewWriter()
+    all.Bytes(body.Data)
+    expect(!isWhole(all.Data.Part(0, 3)))
+    expect(!isWhole(all.Data.Part(0, all.Data.Len() - 1)))
+    expect(isWhole(all.Data))
+    const greeting = greetingIn(all.Data) else {
+        panic("no greeting")
+    }
+    expect(greeting.hasReplace && !greeting.hasSync)
+    expect(greeting.size == all.Data.Len())
+    const other = octets.FromText("This account is not available")
+    expect(isWhole(other) && greetingIn(other).IsNone())
+}
+
+test "names that are not UTF-8 are shown with other signs" {
+    var name = octets.FromText("a")
+    name.Push(228)
+    name.AddText("b")
+    expect(nameOf(name) == "a�b")
+    expect(nameOf(octets.FromText("è")) == "è")
+}

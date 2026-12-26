@@ -1,0 +1,110 @@
+package sftp
+
+import octets
+import sshkey
+import std.text
+
+// Tells why something did not work.
+enum Error {
+    // There is no such file or folder.
+    Missing
+    // The user may not do this.
+    Denied
+    // The server did not do it, for the reason given. Many servers only say
+    // that it failed, as when a folder is not empty or a file exists.
+    Failed(reason String)
+    // The server does not know how to do this.
+    Unknown
+    // The file is larger than allowed.
+    TooLarge
+    // The file on this side could not be read or written, for the reason given.
+    Here(reason String)
+    // The server does not speak SFTP as it should.
+    Damaged
+    // The session is over, for the reason given.
+    Lost(reason String)
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        Missing: "there is no such file"
+        Denied: "this is not allowed"
+        Failed(reason): "the server failed: " + reason
+        Unknown: "the server cannot do this"
+        TooLarge: "the file is too large"
+        Here(reason): "the file on this side: " + reason
+        Damaged: "the server does not speak SFTP as it should"
+        Lost(reason): "the session is over: " + reason
+    }
+}
+
+fn copyError(error Error) Error {
+    match error {
+        Missing: .Missing
+        Denied: .Denied
+        Failed(reason): .Failed(reason = text.Copy(reason))
+        Unknown: .Unknown
+        TooLarge: .TooLarge
+        Here(reason): .Here(reason = text.Copy(reason))
+        Damaged: .Damaged
+        Lost(reason): .Lost(reason = text.Copy(reason))
+    }
+}
+
+// What a server says at the end of most requests.
+struct status {
+    code u64
+    words String
+}
+
+fn statusIn(body octets.Octets) Option<status> {
+    var from = sshkey.NewReader(body.Copy())
+    const code = from.Number() else {
+        return .None
+    }
+    var words = ""
+    // Very old servers leave the words away.
+    match from.Bytes() {
+        Some(data): {
+            words = textOf(data)
+        }
+        None: {}
+    }
+    .Some(status { code = code words = words })
+}
+
+fn errorOf(status status) Error {
+    if status.code == 2 return .Missing
+    if status.code == 3 return .Denied
+    if status.code == 8 return .Unknown
+    if status.words == "" return .Failed(reason = "it does not say why")
+    .Failed(reason = text.Copy(status.words))
+}
+
+fn textOf(data octets.Octets) String {
+    const found = data.Text() else {
+        return ""
+    }
+    found
+}
+
+// Returns a name. What is not UTF-8 in it is replaced.
+fn nameOf(data octets.Octets) String {
+    const found = data.Text() else {
+        var out = octets.New()
+        var at usize = 0
+        while at < data.Len() {
+            if data.At(at) < 128 {
+                out.Push(data.At(at))
+            } else {
+                out.Push(239)
+                out.Push(191)
+                out.Push(189)
+            }
+            at += 1
+        }
+        return textOf(out)
+    }
+    found
+}

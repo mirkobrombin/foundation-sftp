@@ -1,0 +1,415 @@
+package sftp
+
+import octets
+import sshkey
+import std.concurrent
+import std.text
+import vec
+
+// Works with the files of a server, for any number of tasks at the same time.
+// Give each task a clone of it. Names without a slash in front are looked for
+// in the folder of the user.
+@concurrent.Transferable()
+struct Handle {
+    asks Sender<ask>
+    hasReplace bool
+    hasSync bool
+
+    // Returns another handle to the same session.
+    fn Clone(self) Handle {
+        Handle {
+            asks = self.asks.clone()
+            hasReplace = self.hasReplace
+            hasSync = self.hasSync
+        }
+    }
+
+    // Returns what a file holds. When it has more bytes than the limit, this
+    // fails.
+    fn Read(self, path String, limit usize) Task<Result<octets.Octets, Error>> {
+        spawn readAll(self.Clone(), text.Copy(path), limit)
+    }
+
+    // Writes a file, and replaces what it had. Others may see a half of it, and
+    // it stays when this fails. To avoid that, write to another name and use
+    // `Replace`.
+    fn Write(self, path String, $data octets.Octets) Task<Result<void, Error>> {
+        spawn writeAll(self.Clone(), text.Copy(path), $data)
+    }
+
+    // Copies a file from the server to this side, and returns its size. It is
+    // never held as a whole.
+    fn Download(self, path String, here String) Task<Result<u64, Error>> {
+        spawn download(self.Clone(), text.Copy(path), text.Copy(here))
+    }
+
+    // Copies a file from this side to the server, and returns its size.
+    fn Upload(self, here String, path String) Task<Result<u64, Error>> {
+        spawn upload(self.Clone(), text.Copy(here), text.Copy(path))
+    }
+
+    // Opens a file to read or write parts of it.
+    fn Open(self, path String, way Way) Task<Result<own File, Error>> {
+        spawn openFile(self.Clone(), text.Copy(path), way)
+    }
+
+    // Returns the files in a folder, in no order. A name that is not UTF-8 has
+    // other signs in it, so that the file cannot be reached.
+    fn List(self, path String) Task<Result<vec.Vec<Entry>, Error>> {
+        spawn list(self.Clone(), text.Copy(path))
+    }
+
+    // Returns what is known about a file, or about what a link leads to.
+    fn Facts(self, path String) Task<Result<Facts, Error>> {
+        spawn facts(self.asks.clone(), 17, packed(path))
+    }
+
+    // Does the same, but a link is not followed.
+    fn LinkFacts(self, path String) Task<Result<Facts, Error>> {
+        spawn facts(self.asks.clone(), 7, packed(path))
+    }
+
+    // Makes a folder. It must not exist, and the one around it must.
+    fn MakeFolder(self, path String) Task<Result<void, Error>> {
+        var out = sshkey.NewWriter()
+        out.Text(path)
+        out.Number(0)
+        spawn done(self.asks.clone(), 14, out.Data.Copy())
+    }
+
+    // Removes a file or a link, but no folder.
+    fn Remove(self, path String) Task<Result<void, Error>> {
+        spawn done(self.asks.clone(), 13, packed(path))
+    }
+
+    // Removes a folder with nothing in it.
+    fn RemoveFolder(self, path String) Task<Result<void, Error>> {
+        spawn done(self.asks.clone(), 15, packed(path))
+    }
+
+    // Gives a file another name. Nothing should have that name yet: OpenSSH
+    // refuses then, and some others replace it.
+    fn Rename(self, from String, to String) Task<Result<void, Error>> {
+        spawn done(self.asks.clone(), 18, packedTwo(from, to))
+    }
+
+    // Gives a file another name, and replaces what has that name in one step.
+    // Servers other than OpenSSH may not know how.
+    fn Replace(self, from String, to String) Task<Result<void, Error>> {
+        if !self.hasReplace return spawn unknown()
+        spawn done(self.asks.clone(), 200, renaming(from, to))
+    }
+
+    // Makes a link that leads to a target.
+    fn Link(self, target String, path String) Task<Result<void, Error>> {
+        // Nearly all servers want them in the order of OpenSSH, which is not
+        // the one that was written down once.
+        spawn done(self.asks.clone(), 20, packedTwo(target, path))
+    }
+
+    // Returns where a link leads to.
+    fn Target(self, path String) Task<Result<String, Error>> {
+        spawn name(self.asks.clone(), 19, packed(path))
+    }
+
+    // Returns the whole name of a file from the root on, without links. For
+    // `.` this is the folder of the user.
+    fn Whole(self, path String) Task<Result<String, Error>> {
+        spawn name(self.asks.clone(), 16, packed(path))
+    }
+
+    // Sets who may do what, such as 384 for 600 in octal digits.
+    fn SetRights(self, path String, rights u64) Task<Result<void, Error>> {
+        var out = sshkey.NewWriter()
+        out.Text(path)
+        out.Number(4)
+        out.Number(rights % 4096)
+        spawn done(self.asks.clone(), 9, out.Data.Copy())
+    }
+
+    // Sets when a file was read and changed last, in seconds since 1970.
+    fn SetTimes(
+        self,
+        path String,
+        accessed u64,
+        changed u64
+    ) Task<Result<void, Error>> {
+        var out = sshkey.NewWriter()
+        out.Text(path)
+        out.Number(8)
+        out.Number(accessed)
+        out.Number(changed)
+        spawn done(self.asks.clone(), 9, out.Data.Copy())
+    }
+}
+
+fn packed(path String) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Text(path)
+    out.Data.Copy()
+}
+
+fn packedTwo(first String, second String) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Text(first)
+    out.Text(second)
+    out.Data.Copy()
+}
+
+fn renaming(from String, to String) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Text("posix-rename@openssh.com")
+    out.Text(from)
+    out.Text(to)
+    out.Data.Copy()
+}
+
+task unknown() Result<void, Error> {
+    .Err(.Unknown)
+}
+
+
+// Sends a request, and returns where its answer will come.
+task launch(
+    $asks Sender<ask>,
+    kind u64,
+    $body octets.Octets
+) Receiver<answered> {
+    const Channel { sender receiver } = channel<answered>(1)
+    // When this fails, the sender is gone too, and that is noticed.
+    discard asks.send(ask {
+        kind = kind
+        body = body
+        reply = sender
+        grip = .None
+    })
+    receiver
+}
+
+task awaited($answers Receiver<answered>) Result<answer, Error> {
+    const received = answers.receive()
+    const answered = received else {
+        return .Err(gone())
+    }
+    const answered { result } = answered
+    result
+}
+
+task request(
+    $asks Sender<ask>,
+    kind u64,
+    $body octets.Octets
+) Result<answer, Error> {
+    const launching = spawn launch($asks, kind, $body)
+    const answers = $launching.wait()
+    const waiting = spawn awaited($answers)
+    const answer = $waiting.wait()
+    answer
+}
+
+fn gone() Error {
+    .Lost(reason = "it was closed")
+}
+
+// Asks for something that has no other answer than whether it worked.
+task done(
+    $asks Sender<ask>,
+    kind u64,
+    $body octets.Octets
+) Result<void, Error> {
+    const asking = spawn request($asks, kind, $body)
+    const asked = $asking.wait()
+    const answer = asked else reason {
+        return .Err(reason)
+    }
+    verdictOf(answer)
+}
+
+fn verdictOf(answer answer) Result<void, Error> {
+    if answer.kind != 101 return .Err(.Damaged)
+    const status = statusIn(answer.body) else {
+        return .Err(.Damaged)
+    }
+    if status.code == 0 return .Ok
+    .Err(errorOf(status))
+}
+
+// Returns why an answer is not of the kind that it should be.
+fn reasonIn(answer answer) Error {
+    const verdict = verdictOf(answer)
+    verdict else reason {
+        return reason
+    }
+    .Damaged
+}
+
+task facts(
+    $asks Sender<ask>,
+    kind u64,
+    $body octets.Octets
+) Result<Facts, Error> {
+    const asking = spawn request($asks, kind, $body)
+    const asked = $asking.wait()
+    const answer = asked else reason {
+        return .Err(reason)
+    }
+    if answer.kind != 105 return .Err(reasonIn(answer))
+    var from = sshkey.NewReader(answer.body.Copy())
+    const found = readFacts(&from) else {
+        return .Err(.Damaged)
+    }
+    .Ok(found)
+}
+
+task name(
+    $asks Sender<ask>,
+    kind u64,
+    $body octets.Octets
+) Result<String, Error> {
+    const asking = spawn request($asks, kind, $body)
+    const asked = $asking.wait()
+    const answer = asked else reason {
+        return .Err(reason)
+    }
+    if answer.kind != 104 return .Err(reasonIn(answer))
+    const names = entriesIn(answer.body) else {
+        return .Err(.Damaged)
+    }
+    if names.Len() != 1 return .Err(.Damaged)
+    const first = names.At(0, fn(one Entry) Entry { one.Copy() }) else {
+        return .Err(.Damaged)
+    }
+    .Ok(text.Copy(first.Name))
+}
+
+fn entriesIn(body octets.Octets) Option<vec.Vec<Entry>> {
+    var out = vec.New<Entry>()
+    var from = sshkey.NewReader(body.Copy())
+    const count = from.Number() else {
+        return .None
+    }
+    var left = count
+    while left > 0 {
+        const name = from.Bytes() else {
+            return .None
+        }
+        // This is the line that `ls` would show.
+        const line = from.Bytes() else {
+            return .None
+        }
+        discard line
+        const facts = readFacts(&from) else {
+            return .None
+        }
+        out.Push(Entry { Name = nameOf(name) Facts = facts })
+        left -= 1
+    }
+    .Some(out)
+}
+
+task list($handle Handle, $path String) Result<vec.Vec<Entry>, Error> {
+    const opening = spawn grab(handle.asks.clone(), 11, packed(path))
+    const opened = $opening.wait()
+    const door = opened else reason {
+        return .Err(reason)
+    }
+    const door { key hold } = door
+    const reading = spawn listAll(handle.asks.clone(), key.Copy())
+    const read = $reading.wait()
+    const closing = spawn shut(handle.asks.clone(), $key, $hold)
+    const closed = $closing.wait()
+    // All that it had is here already.
+    discard closed
+    read
+}
+
+// Puts the key of an open file or folder in a request.
+fn keyed(key octets.Octets) octets.Octets {
+    var out = sshkey.NewWriter()
+    out.Bytes(key)
+    out.Data.Copy()
+}
+
+// Something that is open as long as anybody holds this.
+struct door {
+    key octets.Octets
+    hold Sender<bool>
+}
+
+// Closes something that is open, and tells that this is done.
+task shut(
+    $asks Sender<ask>,
+    $key octets.Octets,
+    $hold Sender<bool>
+) Result<void, Error> {
+    const told = hold.send(true)
+    told else {
+        return .Err(gone())
+    }
+    const closing = spawn done($asks, 4, keyed(key))
+    const closed = $closing.wait()
+    closed
+}
+
+// Opens a file or a folder.
+task grab(
+    $asks Sender<ask>,
+    kind u64,
+    $body octets.Octets
+) Result<door, Error> {
+    const Channel { sender as hold receiver as life } = channel<bool>(1)
+    const Channel { sender receiver } = channel<answered>(1)
+    const grip = grip { life = life asks = asks.clone() }
+    const sent = asks.send(ask {
+        kind = kind
+        body = body
+        reply = sender
+        grip = .Some(grip)
+    })
+    sent else {
+        return .Err(gone())
+    }
+    const waiting = spawn awaited($receiver)
+    const waited = $waiting.wait()
+    const answer = waited else reason {
+        return .Err(reason)
+    }
+    if answer.kind != 102 return .Err(reasonIn(answer))
+    const key = keyIn(answer) else {
+        return .Err(.Damaged)
+    }
+    .Ok(door { key = key hold = hold })
+}
+
+fn isEnd(answer answer) bool {
+    if answer.kind != 101 return false
+    const status = statusIn(answer.body) else {
+        return false
+    }
+    status.code == 1
+}
+
+task listAll(
+    $asks Sender<ask>,
+    $key octets.Octets
+) Result<vec.Vec<Entry>, Error> {
+    var out = vec.New<Entry>()
+    while true {
+        const asking = spawn request(asks.clone(), 12, keyed(key))
+        const asked = $asking.wait()
+        const answer = asked else reason {
+            return .Err(reason)
+        }
+        if isEnd(answer) return .Ok(out)
+        if answer.kind != 104 return .Err(reasonIn(answer))
+        const some = entriesIn(answer.body) else {
+            return .Err(.Damaged)
+        }
+        some.Each(fn(at usize, one Entry) void capture(&out) {
+            if one.Name != "." && one.Name != ".." {
+                out.Push(one.Copy())
+            }
+        })
+    }
+    .Ok(out)
+}
